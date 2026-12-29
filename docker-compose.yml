@@ -1,24 +1,22 @@
 services:
-  bot:
+  bot-prod:
     image: ghcr.io/islavok/itmo-schedule:latest
     profiles: [ "prod" ]
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      DB_HOST: postgres-prod
+      REDIS_HOST: redis-prod
     depends_on:
-      redis:
+      redis-prod:
         condition: service_healthy
-      postgres:
+      postgres-prod:
         condition: service_healthy
     volumes:
       - ./data:/src/data
       - ./messages.yaml:/src/messages.yaml
       - ./google-credentials.json:/src/google-credentials.json
-    deploy:
-      resources:
-        limits:
-          cpus: '0.5'
-          memory: 512M
     networks:
       - bot_network
 
@@ -27,10 +25,13 @@ services:
     profiles: [ "dev" ]
     env_file:
       - .env
+    environment:
+      DB_HOST: postgres-dev
+      REDIS_HOST: redis-dev
     depends_on:
-      redis:
+      redis-dev:
         condition: service_healthy
-      postgres:
+      postgres-dev:
         condition: service_healthy
     volumes:
       - ./bot:/src/bot
@@ -44,56 +45,98 @@ services:
     networks:
       - bot_network
 
-  redis:
+  redis-prod:
     image: redis:alpine
     restart: unless-stopped
     volumes:
-      - redis_data:/data
-    profiles: [ "dev", "prod" ]
+      - redis_data_prod:/data
+    profiles: [ "prod" ]
     healthcheck:
       test: ["CMD","redis-cli","ping"]
       interval: 30s
       timeout: 10s
       retries: 3
-    deploy:
-      resources:
-        limits:
-          cpus: '0.3'
-          memory: 256M
     networks:
       - bot_network
 
-  postgres:
-    image: postgres:17-alpine
-    profiles: [ "dev", "prod", "migrate" ]
+  redis-dev:
+    image: redis:alpine
+    restart: unless-stopped
+    volumes:
+      - redis_data_dev:/data
+    profiles: [ "dev" ]
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - bot_network
+
+  postgres-prod:
+    image: ghcr.io/islavok-projects/pgbackrest-docker:2.0.0-rc.3-pg17
+    pull_policy: missing
+    profiles: [ "prod" ]
     restart: unless-stopped
     env_file:
-      - .env
+      - pgbackrest.env
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      PGBACKREST_STANZA: itmo-schedule
+      PGBACKREST_REPO1_PATH: /nl-2/itmo-schedule
+      PGBACKREST_ARCHIVE_PUSH_QUEUE_MAX: 1GiB
+      CRON_FULL: "35 3 * * 0"
+      CRON_DIFF: "35 3 * * 1-6"
+      CRON_INCR: "35 9,15,21 * * *"
+      VERIFY_CRON: "35 5 * * *"
+      TZ: Europe/Moscow
+    # Shutdown waits for WAL archiving, which takes long while S3 is unreachable.
+    stop_grace_period: 60s
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_data_prod:/var/lib/postgresql/data
+      - pgbackrest_scratch:/var/lib/pgbackrest-docker
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
       interval: 10s
       timeout: 5s
       retries: 5
-    deploy:
-      resources:
-        limits:
-          cpus: '0.5'
-          memory: 512M
     networks:
       - bot_network
     ports:
-      - "5434:5432"
+      - "127.0.0.1:5434:5432"
+
+  postgres-dev:
+    image: postgres:17
+    profiles: [ "dev", "migrate" ]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data_dev:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "127.0.0.1:5434:5432"
+    networks:
+      - bot_network
 
   migrate:
     build: .
     profiles: [ "migrate" ]
     env_file:
       - .env
+    environment:
+      DB_HOST: postgres-dev
     command: tail -f /dev/null
     depends_on:
-      postgres:
+      postgres-dev:
         condition: service_healthy
     volumes:
       - ./bot:/src/bot
@@ -108,8 +151,11 @@ services:
       - bot_network
 
 volumes:
-  redis_data:
-  postgres_data:
+  redis_data_prod:
+  redis_data_dev:
+  postgres_data_prod:
+  postgres_data_dev:
+  pgbackrest_scratch:
 
 networks:
   bot_network:
